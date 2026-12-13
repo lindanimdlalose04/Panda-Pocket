@@ -1,0 +1,38 @@
+# Proves the solution compiles on a clean machine.
+#
+# Deliberately build only. There are no unit tests yet, and a workflow that
+# claimed to run them would be worse than one that does not pretend. What this
+# does prove is the thing a reader most wants to know before cloning: that the
+# repository is complete and builds from nothing but the source in it.
+
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          # global.json pins 8.0.302 with rollForward latestFeature, so the
+          # runner is allowed a newer patch of the same band.
+          dotnet-version: '8.0.x'
+
+      - name: Restore
+        run: dotnet restore PandaPocket.sln
+
+      - name: Build
+        run: dotnet build PandaPocket.sln --configuration Release --no-restore
+
+      - name: Check the compose file parses
+        run: docker compose -f docker-compose.yml config --quiet

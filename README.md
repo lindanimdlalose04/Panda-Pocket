@@ -1,17 +1,152 @@
 # Panda Pocket
 
-A merchant crypto payment gateway. A South African business accepts payment in
-crypto and receives ZAR. The merchant never holds crypto and never carries
-exchange rate risk.
+**Take crypto payments. Get rand. Never hold a coin.**
 
-Built for ITRI 623 (Databases 2), North-West University.
+[![build](https://github.com/lindanimdlalose04/Panda-Pocket/actions/workflows/build.yml/badge.svg)](https://github.com/lindanimdlalose04/Panda-Pocket/actions/workflows/build.yml)
+[![licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
+[![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4.svg)](https://dotnet.microsoft.com/)
+[![Neo4j](https://img.shields.io/badge/Neo4j-5-008CC1.svg)](https://neo4j.com/)
 
-It is built in two halves. The payment gateway itself, and a security layer on
-top of it that records what every service does, detects patterns in that record,
-and answers questions about it from a Neo4j knowledge graph. If you came here
-for the retrieval-augmented part, jump to [The security layer](#the-security-layer-soc-knowledge-graph-and-rag).
+A coffee shop wants to accept Bitcoin. It does not want to own Bitcoin, learn
+what a wallet is, or find out on Friday that Monday's takings are worth fifteen
+percent less. Panda Pocket sits in the middle: the customer pays in crypto, the
+shop is credited in rand at a rate locked when the invoice was created, and the
+platform carries the price risk for the fifteen minutes in between.
 
-## Running it
+That is the product. The other half of this repository is a security layer that
+watches it: every service records what it does, six rules look for patterns in
+that record, and a Neo4j knowledge graph answers questions about what it found,
+with the evidence attached.
+
+![Architecture](docs/screenshots/07-architecture.png)
+
+## Run it
+
+Needs [Docker Desktop](https://www.docker.com/products/docker-desktop/) and the
+[.NET 8 SDK](https://dotnet.microsoft.com/download). Nothing else.
+
+```bash
+git clone https://github.com/lindanimdlalose04/Panda-Pocket.git
+cd Panda-Pocket
+docker compose up -d
+```
+
+Then open **http://localhost:5000**. A demo merchant is seeded on first start,
+so there is nothing to configure:
+
+| | |
+|---|---|
+| Dashboard login | `owner@democoffee.co.za` / `demo-password-123` |
+| API key | `pk_live_demo0000000000000000000000000000000000` |
+
+Create an invoice, click **Checkout** to see what the customer sees, pay it, and
+watch the rand ledger move. Every call that page makes goes through the gateway,
+never directly to a service.
+
+Optional, for the question answering only: [Ollama](https://ollama.com) on the
+host, with `ollama pull mxbai-embed-large` and `ollama pull llama3.2`. Everything
+else works without it.
+
+## Then watch it get attacked
+
+```powershell
+.\infra\simulate-attacks.ps1
+```
+
+Two minutes. It attacks the running system through its public interface: wrong
+API keys, guessed checkout links, failed logins followed by a payout change, a
+real outage of the rate service, and a flood past the rate limit. Nothing is
+inserted into the database.
+
+Open **http://localhost:5000/soc.html** and six alerts are waiting, one per
+rule, each traceable to the events behind it.
+
+![SOC console](docs/screenshots/05-soc-console.png)
+
+Then build the knowledge graph from what just happened and ask it a question at
+**http://localhost:5000/ask.html**:
+
+```bash
+curl -X POST http://localhost:5006/api/graph/load/all
+```
+
+![Ask the graph](docs/screenshots/06-ask-the-graph.png)
+
+Every answer comes back in three parts, with the evidence it was built from
+underneath: which nodes, how closely each matched, which relationships were
+walked, which paragraph was quoted and from which revision of which document.
+
+## What is in here
+
+| | |
+|---|---|
+| **Four payment services** | merchant, invoice, rate, settlement. One database each, isolation enforced in Postgres rather than in code |
+| **An API gateway** | Ocelot, the only public door. API keys, rate limiting, correlation ids, Consul service discovery |
+| **Resilience that is demonstrable** | circuit breaker with a cached fallback, webhook retries with dead-lettering, a ledger that proves itself against its own entries |
+| **A security layer** | 16 event types, 6 detection rules written as SQL, alerts linked to the events behind them |
+| **A knowledge graph** | Neo4j, built from three sources, two of which are read from the running system rather than typed |
+| **Retrieval-augmented answering** | three retrieval routes, two generators, scored against a gold set written before the run |
+
+Twelve containers, one `docker compose up`.
+
+## The bug this found
+
+The security layer was built to watch for attacks. The first real thing it
+caught was a defect in the payment code.
+
+A merchant's balance is a running total, kept beside the ledger entries it is
+derived from. A reconciliation check recalculates the total from the entries on
+every read, on the principle that a stored total is a cache and a cache should
+be provable. It was expected to always pass.
+
+```
+Ledger entries add up to:  R3,285.81
+The stored balance says:   R3,038.31
+Missing:                     R247.50
+```
+
+Two settlements had landed in the same second. Both read the balance, both added
+their own amount to the same starting figure, and the second overwrote the
+first. Both sets of ledger entries were written, so the detail was perfect; only
+the total was wrong. It had been wrong for a month, no test caught it, and no
+user noticed.
+
+The fix is a row lock, in `src/Services/Settlement.Api/Domain/SettlementService.cs`.
+It was verified by settling five invoices at once and confirming the balance
+moved by exactly the right amount.
+
+## Where to start reading
+
+| If you want to see | Open |
+|---|---|
+| How a payment moves through the system | [`src/Services/Invoice.Api/Domain/InvoiceService.cs`](src/Services/Invoice.Api/Domain/InvoiceService.cs) |
+| How the gateway makes identity trustworthy | [`src/Gateway/Authentication/ApiKeyAuthenticationMiddleware.cs`](src/Gateway/Authentication/ApiKeyAuthenticationMiddleware.cs) |
+| How a rule turns events into an alert | [`src/Services/Soc.Api/Domain/Detection/DetectionRules.cs`](src/Services/Soc.Api/Domain/Detection/DetectionRules.cs) |
+| **The retrieval, all three routes** | [`src/Services/Graph.Api/Rag/Retriever.cs`](src/Services/Graph.Api/Rag/Retriever.cs) |
+| **Why an answer can be trusted** | [`src/Services/Graph.Api/Rag/EvidenceEnvelope.cs`](src/Services/Graph.Api/Rag/EvidenceEnvelope.cs) |
+| How the whole thing was scored | [`src/Services/Graph.Api/Rag/Evaluation/`](src/Services/Graph.Api/Rag/Evaluation/) |
+
+The decisions are documented in comments above the code they explain, rather
+than in a document that drifts away from it. Where a comment seems long, it is
+usually recording something that went wrong first.
+
+## Honest about what is missing
+
+- **There are no unit tests.** What exists instead is executable verification:
+  `infra/simulate-attacks.ps1` exercises all six detection rules end to end
+  through the public API, and `infra/verify-isolation.ps1` proves one service
+  cannot reach another's database. Both are real and both are worth more than a
+  passing assertion, but neither is a substitute for a test suite.
+- **Detection is not prevention in two places**, and the system records the gap
+  rather than hiding it: a payout address change is detected rather than blocked,
+  and API key guessing is detected rather than throttled.
+- **The operator pages use the ordinary merchant API key**, because there is no
+  separate operator role yet.
+- **The crypto side is simulated.** There is no chain, no wallet and no real
+  settlement. The rate feed is a local geometric Brownian motion simulator, which
+  is deliberate: it can be made to fail on demand, which an external API cannot.
+
+## Running it in detail
 
 Prerequisites: .NET 8 SDK and Docker Desktop. Nothing else.
 
@@ -539,4 +674,13 @@ rate feed is a local simulator rather than an external API, why `/cancel` is an
 action endpoint rather than a `PATCH`, why three different call types get three
 different resilience strategies, and why one Postgres container with three
 roles is an honest trade rather than a shortcut.
-"# Panda-Pocket" 
+"# Panda-Pocket"
+
+## Context
+
+Built as the ITRI 623 (Databases 2) project at North-West University, across two
+deliverables: the payment platform first, then the security layer, the knowledge
+graph and the retrieval work on top of it. The constraints that came with that,
+polyglot persistence, database per service, a documented resilience strategy per
+call type, shaped the design and are defended in the comments rather than
+assumed.
